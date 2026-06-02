@@ -1109,11 +1109,18 @@ private struct WorkflowPurchaseObserver: View {
     @ObservedObject var purchaseHandler: PurchaseHandler
     let context: WorkflowContext
     let navigator: WorkflowNavigator
+    let testNavigationDriver: WorkflowNavigationTestDriver?
 
-    init(purchaseHandler: PurchaseHandler, context: WorkflowContext, navigator: WorkflowNavigator? = nil) {
+    init(
+        purchaseHandler: PurchaseHandler,
+        context: WorkflowContext,
+        navigator: WorkflowNavigator? = nil,
+        testNavigationDriver: WorkflowNavigationTestDriver? = nil
+    ) {
         self._purchaseHandler = ObservedObject(wrappedValue: purchaseHandler)
         self.context = context
         self.navigator = navigator ?? WorkflowNavigator(workflow: context.workflow)
+        self.testNavigationDriver = testNavigationDriver
     }
 
     var body: some View {
@@ -1125,7 +1132,8 @@ private struct WorkflowPurchaseObserver: View {
             displayCloseButton: false,
             promoOfferCache: nil,
             onDismiss: {},
-            navigator: navigator
+            navigator: navigator,
+            testNavigationDriver: testNavigationDriver
         )
     }
 
@@ -1200,27 +1208,63 @@ private extension WorkflowPaywallViewTests {
 
 }
 
-// MARK: - Callback tests (after navigation)
-// These tests pre-navigate the WorkflowNavigator before creating the view so that
-// the #if DEBUG init seeds transitionState from the already-navigated currentStepId.
-// This verifies callbacks work when WorkflowPaywallView starts at a non-initial step.
-// Testing callbacks that survive a live in-flight transition (handleTriggeredNavigation)
-// requires UI automation and is covered by integration tests.
+// MARK: - Callback tests (after a real navigation transition)
+// Unlike seeding the view at a non-initial step, these tests drive a real step transition
+// through the production navigation path (handleTriggeredNavigation -> navigator.triggerAction
+// -> startTransition) via WorkflowNavigationTestDriver. Once the transition has settled on the
+// navigated-to step, they verify purchase/restore callbacks still fire. This exercises the full
+// forward (and forward-then-back) route end to end, which is the scenario where a navigation
+// regression could silently break the purchase listeners. (We assert on the settled state
+// rather than racing the in-flight two-page window; the transition state machine itself is
+// covered by the unit tests above.)
 
 @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
 extension WorkflowPaywallViewTests {
 
     @MainActor
+    func testNavigationDriverAdvancesNavigatorToNextStep() throws {
+        // Sanity check for the test seam itself: driving the driver must run the real
+        // handleTriggeredNavigation path and advance the navigator from step_a to step_b.
+        let purchaseHandler: PurchaseHandler = .mock()
+        let (context, navigator) = try Self.makeNavigableContext()
+        let driver = WorkflowNavigationTestDriver()
+
+        let dispose = try WorkflowPurchaseObserver(
+            purchaseHandler: purchaseHandler,
+            context: context,
+            navigator: navigator,
+            testNavigationDriver: driver
+        ).addToHierarchy()
+        defer { dispose() }
+
+        expect(navigator.currentStepId) == "step_a"
+
+        driver.navigateForward(componentId: "btn_next")
+
+        expect(navigator.currentStepId).toEventually(equal("step_b"))
+    }
+
+    @MainActor
     func testOnPurchaseCompletedFiredAfterNavigatingToNextStep() throws {
         let purchaseHandler: PurchaseHandler = .mock()
         let (context, navigator) = try Self.makeNavigableContext()
+        let driver = WorkflowNavigationTestDriver()
         var customerInfo: CustomerInfo?
 
-        navigator.triggerAction(componentId: "btn_next")
+        let dispose = try WorkflowPurchaseObserver(
+            purchaseHandler: purchaseHandler,
+            context: context,
+            navigator: navigator,
+            testNavigationDriver: driver
+        )
+        .onPurchaseCompleted { customerInfo = $0 }
+        .addToHierarchy()
+        defer { dispose() }
 
-        _ = try WorkflowPurchaseObserver(purchaseHandler: purchaseHandler, context: context, navigator: navigator)
-            .onPurchaseCompleted { customerInfo = $0 }
-            .addToHierarchy()
+        // Drive a real animated transition, then confirm we actually moved to step_b before
+        // purchasing — otherwise the test could silently regress to asserting from step_a.
+        driver.navigateForward(componentId: "btn_next")
+        expect(navigator.currentStepId).toEventually(equal("step_b"))
 
         Task {
             _ = try await purchaseHandler.purchase(package: TestData.annualPackage)
@@ -1233,13 +1277,21 @@ extension WorkflowPaywallViewTests {
     func testOnRestoreCompletedFiredAfterNavigatingToNextStep() throws {
         let purchaseHandler: PurchaseHandler = .mock()
         let (context, navigator) = try Self.makeNavigableContext()
+        let driver = WorkflowNavigationTestDriver()
         var customerInfo: CustomerInfo?
 
-        navigator.triggerAction(componentId: "btn_next")
+        let dispose = try WorkflowPurchaseObserver(
+            purchaseHandler: purchaseHandler,
+            context: context,
+            navigator: navigator,
+            testNavigationDriver: driver
+        )
+        .onRestoreCompleted { customerInfo = $0 }
+        .addToHierarchy()
+        defer { dispose() }
 
-        _ = try WorkflowPurchaseObserver(purchaseHandler: purchaseHandler, context: context, navigator: navigator)
-            .onRestoreCompleted { customerInfo = $0 }
-            .addToHierarchy()
+        driver.navigateForward(componentId: "btn_next")
+        expect(navigator.currentStepId).toEventually(equal("step_b"))
 
         Task {
             _ = try await purchaseHandler.restorePurchases()
@@ -1253,14 +1305,30 @@ extension WorkflowPaywallViewTests {
     func testOnPurchaseCompletedFiredAfterNavigatingForwardAndBack() throws {
         let purchaseHandler: PurchaseHandler = .mock()
         let (context, navigator) = try Self.makeNavigableContext()
+        let driver = WorkflowNavigationTestDriver()
         var customerInfo: CustomerInfo?
 
-        navigator.triggerAction(componentId: "btn_next")
-        navigator.navigateBack()
+        let dispose = try WorkflowPurchaseObserver(
+            purchaseHandler: purchaseHandler,
+            context: context,
+            navigator: navigator,
+            testNavigationDriver: driver
+        )
+        .onPurchaseCompleted { customerInfo = $0 }
+        .addToHierarchy()
+        defer { dispose() }
 
-        _ = try WorkflowPurchaseObserver(purchaseHandler: purchaseHandler, context: context, navigator: navigator)
-            .onPurchaseCompleted { customerInfo = $0 }
-            .addToHierarchy()
+        // Forward to step_b through the real transition...
+        driver.navigateForward(componentId: "btn_next")
+        expect(navigator.currentStepId).toEventually(equal("step_b"))
+
+        // ...then drive the real back-navigation path (handleDismiss -> navigator.navigateBack).
+        // handleDismiss is a no-op while a transition is in flight, so re-issue the back action
+        // until it takes rather than assuming a fixed settle delay (which would flake on slow CI).
+        expect {
+            driver.navigateBack()
+            return navigator.currentStepId
+        }.toEventually(equal("step_a"))
 
         Task {
             _ = try await purchaseHandler.purchase(package: TestData.annualPackage)

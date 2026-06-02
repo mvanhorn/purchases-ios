@@ -12,6 +12,10 @@
 @_spi(Internal) import RevenueCat
 import SwiftUI
 
+#if DEBUG
+import Combine
+#endif
+
 #if !os(tvOS)
 
 struct WorkflowPageTransitionState<Page> {
@@ -131,6 +135,32 @@ private extension WorkflowPageTransitionState.Direction {
 
 }
 
+#if DEBUG
+/// Test-only driver that lets tests invoke real step navigation through the production
+/// `handleTriggeredNavigation` / `handleDismiss` paths. `WorkflowPaywallView` observes this
+/// and performs the navigation inside its own update cycle, so `@State` transitions and
+/// re-renders behave exactly as they do for a user-initiated tap. This makes it possible to
+/// verify that purchase/restore callbacks survive a real animated step transition.
+final class WorkflowNavigationTestDriver: ObservableObject {
+
+    enum Action {
+        case forward(componentId: String)
+        case back
+    }
+
+    let actions = PassthroughSubject<Action, Never>()
+
+    func navigateForward(componentId: String) {
+        self.actions.send(.forward(componentId: componentId))
+    }
+
+    func navigateBack() {
+        self.actions.send(.back)
+    }
+
+}
+#endif
+
 @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
 struct WorkflowPaywallView: View {
 
@@ -162,6 +192,11 @@ struct WorkflowPaywallView: View {
     /// PackageContext is intentionally cached by reference: PaywallsV2View mutates the same
     /// instance, so user selections persist when revisiting a workflow step.
     @State private var stepPackageContexts: [String: PackageContext]
+
+    #if DEBUG
+    /// Stream of test-driven navigation actions. Resolves to a no-op publisher outside tests.
+    private let testNavigationActions: AnyPublisher<WorkflowNavigationTestDriver.Action, Never>
+    #endif
 
     init(
         context: WorkflowContext,
@@ -199,6 +234,9 @@ struct WorkflowPaywallView: View {
                 )
             )
         )
+        #if DEBUG
+        self.testNavigationActions = Empty(completeImmediately: false).eraseToAnyPublisher()
+        #endif
     }
 
     #if DEBUG
@@ -213,7 +251,8 @@ struct WorkflowPaywallView: View {
         displayCloseButton: Bool,
         promoOfferCache: PaywallPromoOfferCache?,
         onDismiss: @escaping () -> Void,
-        navigator: WorkflowNavigator
+        navigator: WorkflowNavigator,
+        testNavigationDriver: WorkflowNavigationTestDriver? = nil
     ) {
         self.context = context
         self.purchaseHandler = purchaseHandler
@@ -222,6 +261,8 @@ struct WorkflowPaywallView: View {
         self.displayCloseButton = displayCloseButton
         self.promoOfferCache = promoOfferCache
         self.onDismiss = onDismiss
+        self.testNavigationActions = testNavigationDriver?.actions.eraseToAnyPublisher()
+            ?? Empty(completeImmediately: false).eraseToAnyPublisher()
         self._navigator = .init(wrappedValue: navigator)
         let initialStepId = navigator.currentStepId
         let initialPackageInput = Self.buildPackageInput(
@@ -301,6 +342,18 @@ struct WorkflowPaywallView: View {
         .onChangeOf(self.navigator.currentStepId) { _ in
             self.syncExitOfferBinding()
         }
+        #if DEBUG
+        // Test-only: drives real navigation through the production handlers inside the view's
+        // own update cycle, so @State transitions behave exactly as a user-initiated tap would.
+        .onReceive(self.testNavigationActions) { action in
+            switch action {
+            case .forward(let componentId):
+                _ = self.handleTriggeredNavigation(componentId: componentId)
+            case .back:
+                self.handleDismiss()
+            }
+        }
+        #endif
     }
 
     // MARK: - Helpers
