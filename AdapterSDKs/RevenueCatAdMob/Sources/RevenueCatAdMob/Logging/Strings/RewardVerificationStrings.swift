@@ -16,7 +16,6 @@ enum RewardVerificationStrings {
     case setup_install(adType: String, transactionID: String)
     case setup_custom_reward_text_encoding_failed(error: Error)
 
-    case outcome_cancelled(transactionID: String)
     case outcome_suppressed(transactionID: String)
 
     case result_callback_requires_enable
@@ -34,9 +33,6 @@ extension RewardVerificationStrings: LogMessage {
         case let .setup_custom_reward_text_encoding_failed(error):
             return "customRewardText encoding failed: \(error)"
 
-        case let .outcome_cancelled(transactionID):
-            return "Reward verification outcome cancelled (task cancelled before delivery) " +
-                "transactionID=\(transactionID)"
         case let .outcome_suppressed(transactionID):
             return "Reward verification outcome suppressed (token already consumed) transactionID=\(transactionID)"
 
