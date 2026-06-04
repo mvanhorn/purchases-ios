@@ -77,6 +77,8 @@ internal extension RewardVerification {
                 maxAttempts: self.maxAttempts
             ))
 
+            var lastDisposition: PollDisposition = .pending
+
             for attempt in 0..<self.maxAttempts {
                 Logger.verbose(AdsStrings.poll_attempt(
                     attempt: attempt + 1,
@@ -85,47 +87,104 @@ internal extension RewardVerification {
                 ))
 
                 if Task.isCancelled {
-                    Logger.debug(AdsStrings.poll_cancelled(transactionID: clientTransactionID))
-                    return .failed(.unknown)
+                    Logger.warn(AdsStrings.poll_cancelled(transactionID: clientTransactionID))
+                    return .failed(.cancelled)
                 }
                 if attempt > 0 {
                     try? await self.sleeper.sleep(seconds: self.jitter.sample())
                 }
 
-                do {
-                    let status = try await self.statusPoller.pollStatus(
-                        clientTransactionID: clientTransactionID
-                    )
-                    Logger.debug(AdsStrings.poll_status(
-                        status: status.logDescription,
-                        transactionID: clientTransactionID
-                    ))
-                    switch status {
-                    case .verified(let reward): return .verified(reward)
-                    case .failed: return .failed(.backendError)
-                    case .pending, .unknown: continue
-                    }
-                } catch let code as ErrorCode where code.isTransientPolling {
-                    Logger.debug(AdsStrings.poll_transient_error(
-                        error: code,
-                        transactionID: clientTransactionID
-                    ))
-                    continue
-                } catch {
-                    Logger.error(AdsStrings.poll_terminal_error(
-                        error: error,
-                        transactionID: clientTransactionID
-                    ))
-                    return .failed(error is ErrorCode ? .backendError : .unknown)
+                switch await self.pollOnce(clientTransactionID: clientTransactionID) {
+                case .finished(let outcome):
+                    return outcome
+                case .retry(let disposition):
+                    lastDisposition = disposition
                 }
             }
 
-            Logger.warn(AdsStrings.poll_exhausted(
-                maxAttempts: self.maxAttempts,
-                transactionID: clientTransactionID
+            return .failed(self.exhaustionReason(
+                for: lastDisposition,
+                clientTransactionID: clientTransactionID
             ))
-            return .failed(.timeout)
         }
+
+        /// Runs a single poll attempt: either a terminal `Outcome` or a `retry` carrying the
+        /// disposition to remember for exhaustion classification.
+        private func pollOnce(clientTransactionID: String) async -> PollAttemptResult {
+            do {
+                let status = try await self.statusPoller.pollStatus(
+                    clientTransactionID: clientTransactionID
+                )
+                Logger.debug(AdsStrings.poll_status(
+                    status: status.logDescription,
+                    transactionID: clientTransactionID
+                ))
+                switch status {
+                case .verified(let reward):
+                    return .finished(.verified(reward))
+                case let .failed(reason, message):
+                    Logger.warn(AdsStrings.poll_backend_rejected(
+                        reason: reason,
+                        message: message,
+                        transactionID: clientTransactionID
+                    ))
+                    return .finished(.failed(.backendRejected(reason: reason, message: message)))
+                case .pending:
+                    return .retry(.pending)
+                case .unknown:
+                    return .retry(.unknownStatus)
+                }
+            } catch let code as ErrorCode where code.isTransientPolling {
+                Logger.debug(AdsStrings.poll_transient_error(
+                    error: code,
+                    transactionID: clientTransactionID
+                ))
+                return .retry(.transient)
+            } catch is CancellationError {
+                Logger.warn(AdsStrings.poll_cancelled(transactionID: clientTransactionID))
+                return .finished(.failed(.cancelled))
+            } catch {
+                // A non-retryable transport/HTTP failure or a decoding error stopped the poll.
+                Logger.error(AdsStrings.poll_terminal_error(
+                    error: error,
+                    transactionID: clientTransactionID
+                ))
+                return .finished(.failed(.terminalError(error: "\(error)")))
+            }
+        }
+
+        /// Logs the diagnostic for an exhausted poll and returns the matching ``FailureReason``.
+        private func exhaustionReason(
+            for disposition: PollDisposition,
+            clientTransactionID: String
+        ) -> FailureReason {
+            switch disposition {
+            case .pending:
+                Logger.warn(AdsStrings.poll_exhausted_pending(transactionID: clientTransactionID))
+                return .exhaustedPending
+            case .transient:
+                Logger.warn(AdsStrings.poll_exhausted_transient(transactionID: clientTransactionID))
+                return .exhaustedTransient
+            case .unknownStatus:
+                Logger.warn(AdsStrings.poll_unexpected_response(transactionID: clientTransactionID))
+                return .unexpectedResponse
+            }
+        }
+    }
+
+    /// The most recent non-terminal result of a poll attempt, used to classify *why* the attempt
+    /// budget was exhausted (last-observed disposition wins).
+    enum PollDisposition {
+        case pending
+        case transient
+        case unknownStatus
+    }
+
+    /// Outcome of a single ``Poller`` attempt: a terminal result, or a retry carrying the
+    /// disposition to remember.
+    enum PollAttemptResult {
+        case finished(Outcome)
+        case retry(PollDisposition)
     }
 
     // MARK: - Production seam impls
